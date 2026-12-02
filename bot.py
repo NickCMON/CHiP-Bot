@@ -4359,6 +4359,9 @@ async def terra_resume_command(interaction: discord.Interaction) -> None:
 from chip_lockdown import register as register_lockdown
 register_lockdown(bot, ANNOUNCEMENT_CHANNEL_ID, DATA_DIR)
 
+from chip_hero_export import register as register_hero_export
+register_hero_export(bot, DATA_DIR)
+
 # CHiP no longer registers /contest: BiSCUiT is the sole event host.
 # Legacy contest code and saved records remain for safe historical retention.
 bot.tree.add_command(maintenance_group)

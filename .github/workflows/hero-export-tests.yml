@@ -1,0 +1,26 @@
+name: CHiP Hero Export Tests
+
+on:
+  pull_request:
+    paths:
+      - "chip_hero_export.py"
+      - "bot.py"
+      - "tests/test_hero_export.py"
+      - ".github/workflows/hero-export-tests.yml"
+  workflow_dispatch:
+
+jobs:
+  hero-export-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: python -m pip install "discord.py>=2.5,<3"
+      - name: Compile Python sources
+        run: python -m py_compile bot.py chip_hero_export.py tests/test_hero_export.py
+      - name: Run Hero Export unit tests
+        run: python -m unittest discover -s tests -p "test_hero_export.py" -v

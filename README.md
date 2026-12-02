@@ -215,3 +215,62 @@ Owner-only commands: `/lockdown status`, `/lockdown start`, `/lockdown end`.
 The start command saves original channel/category permission overwrites, sync state, and names in a persistent JSON backup under `CHIP_DATA_DIR`, then hides every channel except the CHiP announcement channel (renamed `🔧server-maintenance`, read-only). End restores all saved state.
 **Prerequisites:** Railway persistent volume mounted at `/data`, `CHIP_DATA_DIR=/data`, CHiP Administrator permission, and no other Administrator roles accessible to other members. Administrator bypasses channel overrides; review all roles, including any role shared with CHiP. Do not remove the Railway volume while locked.
 **Caution:** This feature has not been live-tested on your Discord server. Test on a separate test server first. Channel/role additions and permission changes made while locked may not be restored. If a restore fails, the backup is retained; rerun end or restore manually from JSON. Existing `/maintenance` commands remain unchanged.
+
+
+## Export existing Hero Guide threads (S1–S8 source collection)
+
+CHiP can create a **read-only, administrator-only ZIP export** of the old
+Hero Guide text channel. It collects:
+
+- all active threads and accessible archived threads (including private archived
+  threads when CHiP has sufficient permission);
+- each thread's title, messages, author labels, timestamps, embeds and source URLs;
+- original image and file attachments when they can be downloaded;
+- a combined records.json, human-readable index.md, per-thread thread.json and
+  guide.md files, and downloaded media.
+
+This is a source archive for later reviewing S1–S8; it does **not** guess or
+verify hero stats, create the new Forum entries, train CHiP, or change any
+message. If S9/S10 are not in the source channel, they will be added later.
+
+### How to use
+
+1. In Discord, make sure CHiP has **View Channel**, **Read Message History**,
+   and access to the original hero-guide threads. **Manage Threads** is
+   recommended if any archived private threads must be collected.
+2. Run **/hero-export run** and select the **original text channel** containing
+   the old Hero Guide threads. Do **not** select the new test Forum channel.
+   Only users with the Discord Administrator permission can run this command.
+3. The command replies privately with an **export ID** and begins a
+   server-side job. Use **/hero-export status** for progress.
+4. When status is **completed**, use **/hero-export download part:1**.
+   Repeat for part 2, part 3, etc., up to the reported part count.
+   Downloads are **ephemeral** (visible only to the administrator).
+5. Save every ZIP. Extract **each ZIP into the same folder**. Part 1
+   contains records.json, the manifest and index; additional parts
+   primarily contain images and other attachments. ZIP parts can each
+   be opened independently.
+6. Upload the collected ZIP files to ChatGPT for building verified hero
+   records and redesigned visual guides. **Keep original Discord threads**.
+
+The exporter is intentionally cautious: archives default to at most 7 MiB
+so Discord can send them without relying on higher file-upload limits.
+Attachments above 30 MiB, a cumulative 600 MiB download cap, or media larger
+than one ZIP part are recorded in the source metadata with their original
+Discord URLs, but may require separate manual downloading. Every failed or
+inaccessible item is noted in manifest.json; do not assume an export is
+complete until these warnings are reviewed. Season classifications are
+**hints from thread titles**; missing titles are left unclassified rather
+than invented.
+
+The export may take time because CHiP reads and downloads each thread
+through Discord's rate-limited API. Work takes place in the bot process;
+if Railway restarts mid-export, the job is interrupted and can be run again.
+ZIP parts and job status are saved below CHIP_DATA_DIR/hero_exports; mount
+the Railway persistent volume at /data so generated archives survive
+redeployment. Exports consume persistent storage; keep the downloaded ZIPs,
+and periodically remove old export directories from the volume as needed.
+
+This feature does not affect CHiP's translation, announcement, normal
+conversation, or mention-triggered behavior. Future Hero Library retrieval
+and Arena recommendations are separate work.
