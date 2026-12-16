@@ -908,7 +908,17 @@ async def set_language_role(interaction: discord.Interaction, role_id: int, lang
     await interaction.response.defer(ephemeral=True)
     try:
         await synchronize_member_roles(interaction.user, selected_language=role_id)
-        await interaction.followup.send(f"Your language has been set to **{language_name}**. Choose your cookie flavor below (optional).", view=CookieColorView(), ephemeral=True)
+        messages = {
+            "en": "Your language is set. Choose your cookie flavor below (optional).",
+            "es": "Tu idioma está configurado. Elige tu sabor de galleta (opcional).",
+            "pt": "Seu idioma foi definido. Escolha seu sabor de cookie (opcional).",
+            "fr": "Votre langue est définie. Choisissez votre saveur de cookie (facultatif).",
+            "de": "Deine Sprache ist eingestellt. Wähle deine Cookie-Sorte (optional).",
+            "tr": "Diliniz ayarlandı. Kurabiye çeşidinizi seçin (isteğe bağlı).",
+            "ar": "تم تعيين لغتك. اختر نكهة الكوكيز (اختياري).",
+            "zh-CN": "语言已设置。请选择你的饼干口味（可选）。",
+        }
+        await interaction.followup.send(messages[LANGUAGE_ROLE_TO_CODE[role_id]], view=CookieColorView(), ephemeral=True)
     except (discord.HTTPException, RuntimeError):
         log.exception("Language role synchronization failed")
         await interaction.followup.send("Unable to synchronize your language roles. Please contact an administrator.", ephemeral=True)
@@ -4522,7 +4532,7 @@ async def sync_application_commands() -> None:
 async def on_member_update(before: discord.Member, after: discord.Member):
     if after.bot or not membership_guild(after.guild):
         return
-    relevant = LANGUAGE_ROLE_IDS | PRIVATE_LANGUAGE_ROLE_IDS | {R42_MEMBERSHIP_ROLE_ID, LEGION_MEMBERSHIP_ROLE_ID}
+    relevant = LANGUAGE_ROLE_IDS | PRIVATE_LANGUAGE_ROLE_IDS | {R42_MEMBERSHIP_ROLE_ID, LEGION_MEMBERSHIP_ROLE_ID, COOKIE_MEMBERSHIP_ROLE_ID}
     if ({r.id for r in before.roles} ^ {r.id for r in after.roles}) & relevant or before.pending != after.pending:
         try:
             await synchronize_member_roles(after)
