@@ -157,11 +157,62 @@ SVS_CHANNELS = {
 }
 
 # Each message is translated only to channels inside its own group.
+R42_GENERAL_CHANNELS: Dict[int, str] = {
+    1580479749149556838: "en",
+    1581751607719239861: "es",
+    1581751649117011978: "pt",
+    1581751681300041891: "fr",
+    1581751710169309334: "de",
+    1581751743803293756: "tr",
+    1581751777240293436: "ar",
+    1581751808399769843: "zh-CN",
+}
+
+LEGION_CHANNELS: Dict[int, str] = {
+    1580478995856629810: "en",
+    1581757363944292612: "es",
+    1581757509037989939: "pt",
+}
+
 TRANSLATION_GROUPS = {
     "general": GENERAL_CHANNELS,
     "r4_officers": R4_CHANNELS,
     "svs": SVS_CHANNELS,
+    "r42_general": R42_GENERAL_CHANNELS,
+    "legion": LEGION_CHANNELS,
 }
+
+COOKIE_MEMBERSHIP_ROLE_ID = 1529545121001902262
+R42_MEMBERSHIP_ROLE_ID = 1571331776566001664
+LEGION_MEMBERSHIP_ROLE_ID = 1580380853740118148
+
+R42_LANGUAGE_ROLES = {
+    "en": 1580461746882351164,
+    "es": 1580461965195616276,
+    "pt": 1580462137153683547,
+    "fr": 1580462223984435260,
+    "de": 1580462282092060713,
+    "tr": 1580462289881010307,
+    "ar": 1580462291202211912,
+    "zh-CN": 1580462388048826408,
+}
+
+LEGION_LANGUAGE_ROLES = {
+    "en": 1580729057312772116,
+    "es": 1580729234350014618,
+    "pt": 1580729269460668507,
+}
+
+# Reject ambiguous routing rather than forwarding private messages into
+# a group selected by dictionary order.
+_configured_channel_ids = [
+    channel_id
+    for channels in TRANSLATION_GROUPS.values()
+    for channel_id in channels
+]
+if len(_configured_channel_ids) != len(set(_configured_channel_ids)):
+    raise RuntimeError("Duplicate translation channel IDs across groups")
+
 
 LANGUAGE_NAMES = {
     "en": "English",
@@ -788,49 +839,117 @@ def member_language(member: discord.Member) -> str:
     return "en"
 
 
-async def set_language_role(interaction: discord.Interaction, role_id: int, language_name: str):
-    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
-        await interaction.response.send_message(
-            "This button can only be used inside the CMON server.",
-            ephemeral=True,
-        )
-        return
-
-    selected_role = interaction.guild.get_role(role_id)
-    if selected_role is None:
-        await interaction.response.send_message(
-            "I could not find that language role. Please tell an administrator.",
-            ephemeral=True,
-        )
-        return
-
-    roles_to_remove = [
-        role for role in interaction.user.roles
-        if role.id in LANGUAGE_ROLE_IDS and role.id != role_id
-    ]
-
+async def localized_member_notice(member, text, language=None):
+    """Translate only bot-authored UI text, never user conversation or identifiers."""
+    code = language or (member_language(member) if isinstance(member, discord.Member) else "en")
+    if code == "en":
+        return text
     try:
-        if roles_to_remove:
-            await interaction.user.remove_roles(
-                *roles_to_remove,
-                reason="Member changed language selection",
-            )
+        translated = await asyncio.wait_for(azure_translator.translate_many(text, "en", [code]), timeout=4)
+        return translated.get(code) or text
+    except (TranslationError, asyncio.TimeoutError):
+        log.warning("Onboarding notice translation unavailable for %s", code)
+        return text
 
-        if selected_role not in interaction.user.roles:
-            await interaction.user.add_roles(
-                selected_role,
-                reason=f"Member selected {language_name}",
-            )
 
-        await interaction.response.send_message(
-            f"Your language has been set to **{language_name}**.",
-            ephemeral=True,
-        )
-    except discord.Forbidden:
-        await interaction.response.send_message(
-            "I cannot assign that role. Make sure the Cookie Translator role is above the language roles and has Manage Roles enabled.",
-            ephemeral=True,
-        )
+PRIVATE_LANGUAGE_ROLE_IDS = set(R42_LANGUAGE_ROLES.values()) | set(LEGION_LANGUAGE_ROLES.values())
+ROLE_SYNC_LOCKS = {}
+ROLE_SYNC_GUILD_ID = env_int("CHIP_MEMBERSHIP_GUILD_ID")
+
+
+def membership_guild(guild):
+    return guild is not None and (
+        guild.id == ROLE_SYNC_GUILD_ID if ROLE_SYNC_GUILD_ID
+        else guild.get_role(R42_MEMBERSHIP_ROLE_ID) is not None
+        and guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID) is not None
+    )
+
+
+def desired_private_roles(role_ids):
+    language = next((code for rid, code in LANGUAGE_ROLE_TO_CODE.items()
+                     if rid in role_ids), None)
+    desired = set()
+    if language and R42_MEMBERSHIP_ROLE_ID in role_ids:
+        desired.add(R42_LANGUAGE_ROLES[language])
+        if LEGION_MEMBERSHIP_ROLE_ID in role_ids:
+            desired.add(LEGION_LANGUAGE_ROLES.get(language, LEGION_LANGUAGE_ROLES["en"]))
+    return desired
+
+
+async def apply_managed_roles(member, managed, desired):
+    current = {role.id for role in member.roles}
+    remove = [role for role in member.roles if role.id in managed - desired]
+    add = [member.guild.get_role(rid) for rid in desired - current]
+    if remove:
+        await member.remove_roles(*remove, reason="CHiP access synchronization")
+    if any(role is None for role in add):
+        raise RuntimeError("Configured access role missing")
+    if add:
+        await member.add_roles(*add, reason="CHiP access synchronization")
+
+
+async def synchronize_member_roles(member, selected_language=None, clear=False):
+    if member.bot or not membership_guild(member.guild):
+        return
+    lock = ROLE_SYNC_LOCKS.setdefault((member.guild.id, member.id), asyncio.Lock())
+    async with lock:
+        member = await member.guild.fetch_member(member.id)
+        ids = {role.id for role in member.roles}
+        if member.pending:
+            await apply_managed_roles(member, PRIVATE_LANGUAGE_ROLE_IDS, set())
+            if selected_language is not None:
+                raise RuntimeError("Membership screening is incomplete")
+            return
+        if selected_language is not None and selected_language not in LANGUAGE_ROLE_IDS:
+            raise RuntimeError("Unknown public language role")
+        if clear or selected_language is not None:
+            desired_public = set() if clear else {selected_language}
+            # Revoke old private access before changing language.
+            await apply_managed_roles(member, PRIVATE_LANGUAGE_ROLE_IDS, set())
+            member = await member.guild.fetch_member(member.id)
+            await apply_managed_roles(member, LANGUAGE_ROLE_IDS, desired_public)
+            member = await member.guild.fetch_member(member.id)
+            ids = {role.id for role in member.roles}
+        # Revoke stale private access before any optional membership cleanup.
+        desired = set() if member.pending else desired_private_roles(ids)
+        await apply_managed_roles(member, PRIVATE_LANGUAGE_ROLE_IDS, desired)
+        if member.pending:
+            return
+        if R42_MEMBERSHIP_ROLE_ID in ids and COOKIE_MEMBERSHIP_ROLE_ID in ids:
+            visitor = member.guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID)
+            if visitor is not None:
+                await member.remove_roles(visitor, reason="Verified R42 membership supersedes visitor membership")
+        elif R42_MEMBERSHIP_ROLE_ID not in ids and COOKIE_MEMBERSHIP_ROLE_ID not in ids and ids & LANGUAGE_ROLE_IDS:
+            visitor = member.guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID)
+            if visitor is None:
+                raise RuntimeError("Cookie membership role missing")
+            await member.add_roles(visitor, reason="CHiP public community membership")
+
+
+async def set_language_role(interaction: discord.Interaction, role_id: int, language_name: str):
+    if not isinstance(interaction.user, discord.Member) or not membership_guild(interaction.guild):
+        await interaction.response.send_message("This panel is only available in CMON.", ephemeral=True)
+        return
+    if interaction.user.pending:
+        await interaction.response.send_message("Please accept the community rules first.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await synchronize_member_roles(interaction.user, selected_language=role_id)
+        messages = {
+            "en": "Your language is set. Choose your cookie flavor below (optional).",
+            "es": "Tu idioma está configurado. Elige tu sabor de galleta (opcional).",
+            "pt": "Seu idioma foi definido. Escolha seu sabor de cookie (opcional).",
+            "fr": "Votre langue est définie. Choisissez votre saveur de cookie (facultatif).",
+            "de": "Deine Sprache ist eingestellt. Wähle deine Cookie-Sorte (optional).",
+            "tr": "Diliniz ayarlandı. Kurabiye çeşidinizi seçin (isteğe bağlı).",
+            "ar": "تم تعيين لغتك. اختر نكهة الكوكيز (اختياري).",
+            "zh-CN": "语言已设置。请选择你的饼干口味（可选）。",
+        }
+        await interaction.followup.send(messages[LANGUAGE_ROLE_TO_CODE[role_id]], view=CookieColorView(), ephemeral=True)
+    except (discord.HTTPException, RuntimeError):
+        log.exception("Language role synchronization failed")
+        await interaction.followup.send(await localized_member_notice(interaction.user, "Unable to synchronize your language roles. Please contact an administrator.", LANGUAGE_ROLE_TO_CODE[role_id]), ephemeral=True)
 
 
 class LanguageView(discord.ui.View):
@@ -920,37 +1039,16 @@ class LanguageView(discord.ui.View):
         custom_id="cmon_language_clear",
    )
     async def clear_languages_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        member = interaction.user
-
-        roles_to_remove = [
-            ENGLISH_ROLE_ID,
-            SPANISH_ROLE_ID,
-            PORTUGUESE_ROLE_ID,
-            FRENCH_ROLE_ID,
-            GERMAN_ROLE_ID,
-            TURKISH_ROLE_ID,
-            ARABIC_ROLE_ID,
-            CHINESE_ROLE_ID,
-        ]
-
-        removed = []
-
-        for role_id in roles_to_remove:
-            role = interaction.guild.get_role(role_id)
-            if role and role in member.roles:
-                await member.remove_roles(role)
-                removed.append(role.name)
-
-        if removed:
-            await interaction.response.send_message(
-                "🗑️ All language roles have been removed.",
-                ephemeral=True,
-            )
-        else:
-            await interaction.response.send_message(
-                "You don't currently have any language roles.",
-                 ephemeral=True,
-            )
+        if not isinstance(interaction.user, discord.Member) or not membership_guild(interaction.guild):
+            await interaction.response.send_message("This panel is only available in CMON.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await synchronize_member_roles(interaction.user, clear=True)
+            await interaction.followup.send(await localized_member_notice(interaction.user, "All language roles have been removed."), ephemeral=True)
+        except (discord.HTTPException, RuntimeError):
+            log.exception("Language role clearing failed")
+            await interaction.followup.send(await localized_member_notice(interaction.user, "Unable to clear language roles. Please contact an administrator."), ephemeral=True)
 
 
 # Cosmetic cookie color roles. These roles should have no permissions enabled.
@@ -1027,7 +1125,7 @@ async def set_cookie_color_role(
             )
 
         await interaction.response.send_message(
-            f"🍪 Your cookie color is now **{cookie_name}**!",
+            (await localized_member_notice(interaction.user, "🍪 Your cookie flavor has been selected.")) + f" **{cookie_name}**",
             ephemeral=True,
         )
     except discord.Forbidden:
@@ -1056,12 +1154,12 @@ async def clear_cookie_color_role(interaction: discord.Interaction):
                 reason="Member returned to default Cookie color",
             )
             await interaction.response.send_message(
-                "🍪 Your cosmetic cookie color was removed. You're back to the default Cookie color.",
+                await localized_member_notice(interaction.user, "🍪 Your cosmetic cookie color was removed. You are back to the default Cookie color."),
                 ephemeral=True,
             )
         else:
             await interaction.response.send_message(
-                "You're already using the default Cookie color.",
+                await localized_member_notice(interaction.user, "You are already using the default Cookie color."),
                 ephemeral=True,
             )
     except discord.Forbidden:
@@ -1378,7 +1476,7 @@ async def translate_for_targets(
     # Human Spanish still uses Terra for slang and jokes. CHiP's own Spanish
     # is already clean model output, so Azure can translate it directly and
     # avoid charging the shared AI budget a second time for the same reply.
-    if source_language == "es" and request_kind != "chip_chat_translation":
+    if source_language == "es" and request_kind not in ("chip_chat_translation", "private_message", "private_edit"):
         clarified = await maybe_clarify_spanish(
             protected_text,
             source_message_id,
@@ -1651,6 +1749,41 @@ def translation_group_for_channel(
     return None
 
 
+def private_route_channel_safe(channel, group_name, language):
+    """Fail closed on unexpected visibility grants in new private networks."""
+    if group_name not in ("r42_general", "legion"):
+        return True
+    if not isinstance(channel, discord.TextChannel) or not membership_guild(channel.guild):
+        return False
+    if channel.overwrites_for(channel.guild.default_role).view_channel is not False:
+        return False
+    expected = (R42_LANGUAGE_ROLES if group_name == "r42_general" else LEGION_LANGUAGE_ROLES)[language]
+    role = channel.guild.get_role(expected)
+    if role is None or channel.overwrites_for(role).view_channel is not True:
+        return False
+    for target, overwrite in channel.overwrites.items():
+        if overwrite.view_channel is not True or target.id == expected:
+            continue
+        if isinstance(target, discord.Role):
+            if target.permissions.administrator or (target.managed and target.is_bot_managed()):
+                continue
+        elif isinstance(target, discord.Member):
+            if target.bot or target.id == channel.guild.owner_id or target.guild_permissions.administrator:
+                continue
+        return False
+    return True
+
+
+def safe_linked_channel(guild, source_channel_id, target_channel_id):
+    source = translation_group_for_channel(source_channel_id)
+    target = translation_group_for_channel(target_channel_id)
+    if source is None or target is None or source[0] != target[0]:
+        return False
+    if guild.get_channel(source_channel_id) is None or guild.get_channel(target_channel_id) is None:
+        return False
+    return private_route_channel_safe(guild.get_channel(source_channel_id), source[0], source[1][source_channel_id]) and private_route_channel_safe(guild.get_channel(target_channel_id), target[0], target[1][target_channel_id])
+
+
 async def relay_text_across_translation_group(
     *,
     guild: discord.Guild,
@@ -1669,10 +1802,14 @@ async def relay_text_across_translation_group(
     """Mirror one human or CHiP message to every other language channel."""
 
     source_language = group_channels[source_channel_id]
+    if not private_route_channel_safe(guild.get_channel(source_channel_id), group_name, source_language):
+        log.warning("Blocked relay from unsafe private channel %s", source_channel_id)
+        return
     target_languages = [
         language
         for channel_id, language in group_channels.items()
         if channel_id != source_channel_id
+        and private_route_channel_safe(guild.get_channel(channel_id), group_name, language)
     ]
     translations = (
         await translate_for_targets(
@@ -1680,9 +1817,9 @@ async def relay_text_across_translation_group(
             source_language,
             target_languages,
             source_message_id,
-            request_kind,
+            "private_message" if group_name in ("r42_general", "legion") else request_kind,
         )
-        if original_text
+        if original_text and target_languages
         else {}
     )
     link_group = uuid.uuid4().hex
@@ -1702,6 +1839,12 @@ async def relay_text_across_translation_group(
             continue
 
         target_channel = guild.get_channel(target_channel_id)
+        if (not private_route_channel_safe(target_channel, group_name, target_language)
+                or not private_route_channel_safe(guild.get_channel(source_channel_id), group_name, source_language)):
+            log.warning("Blocked relay to unsafe private channel %s", target_channel_id)
+            continue
+        if original_text and target_channel_id != source_channel_id and target_language not in translations:
+            continue
         if not isinstance(target_channel, discord.TextChannel):
             log.error("Cannot find target text channel ID %s", target_channel_id)
             continue
@@ -3982,6 +4125,14 @@ async def chip_chat_command(
         )
         return
 
+    group = translation_group_for_channel(interaction.channel_id)
+    if group is not None and group[0] in ("r42_general", "legion"):
+        await interaction.response.send_message(
+            "Conversational AI is disabled in confidential channels. Automatic translation remains available.",
+            ephemeral=True,
+        )
+        return
+
     clean_message = message.strip()
     if not clean_message:
         await interaction.response.send_message(
@@ -4420,8 +4571,49 @@ async def sync_application_commands() -> None:
 
 
 @bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if after.bot or not membership_guild(after.guild):
+        return
+    relevant = LANGUAGE_ROLE_IDS | PRIVATE_LANGUAGE_ROLE_IDS | {R42_MEMBERSHIP_ROLE_ID, LEGION_MEMBERSHIP_ROLE_ID, COOKIE_MEMBERSHIP_ROLE_ID}
+    if ({r.id for r in before.roles} ^ {r.id for r in after.roles}) & relevant or before.pending != after.pending:
+        try:
+            await synchronize_member_roles(after)
+        except (discord.HTTPException, RuntimeError):
+            log.exception("Access synchronization failed for member %s", after.id)
+
+
+@tasks.loop(minutes=15)
+async def reconcile_private_access():
+    for guild in bot.guilds:
+        if not membership_guild(guild):
+            continue
+        try:
+            async for member in guild.fetch_members(limit=None):
+                if member.bot:
+                    continue
+                ids = {r.id for r in member.roles}
+                desired = set() if member.pending else desired_private_roles(ids)
+                if (ids & PRIVATE_LANGUAGE_ROLE_IDS != desired
+                    or {R42_MEMBERSHIP_ROLE_ID, COOKIE_MEMBERSHIP_ROLE_ID} <= ids
+                    or (not member.pending and ids & LANGUAGE_ROLE_IDS
+                        and not ids & {R42_MEMBERSHIP_ROLE_ID, COOKIE_MEMBERSHIP_ROLE_ID})):
+                    try:
+                        await synchronize_member_roles(member)
+                    except (discord.HTTPException, RuntimeError):
+                        log.exception("Access reconciliation failed for member %s", member.id)
+        except discord.HTTPException:
+            log.exception("Could not enumerate members for access reconciliation")
+
+
+@bot.event
 async def on_ready():
     await initialize_database()
+    if not reconcile_private_access.is_running():
+        reconcile_private_access.start()
+
+    if not getattr(bot, "region_view_added", False):
+        bot.add_view(RegionMembershipView())
+        bot.region_view_added = True
 
     if not getattr(bot, "language_view_added", False):
         bot.add_view(LanguageView())
@@ -4470,13 +4662,73 @@ async def on_ready():
     print("CHiP is ready.\n")
 
 
+class RegionMembershipView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def choose(self, interaction, requested_r42):
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not membership_guild(interaction.guild):
+            await interaction.response.send_message("This panel is only available in CMON.", ephemeral=True)
+            return
+        if member.pending:
+            await interaction.response.send_message("Please accept the community agreements first.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            member = await interaction.guild.fetch_member(member.id)
+            if member.pending:
+                await interaction.followup.send(await localized_member_notice(member, "Please accept the community agreements first."), ephemeral=True)
+                return
+            ids = {role.id for role in member.roles}
+            # Self-declaration cannot grant or revoke verified regional membership.
+            verified = R42_MEMBERSHIP_ROLE_ID in ids
+            if not verified and COOKIE_MEMBERSHIP_ROLE_ID not in ids:
+                role = interaction.guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID)
+                if role is None:
+                    raise RuntimeError("Cookie membership role missing")
+                await member.add_roles(role, reason="CHiP community onboarding")
+            if requested_r42 and not verified:
+                notice = "R42 access requires leadership verification. Contact a moderator privately to verify your membership. You can select your language now."
+            elif verified:
+                notice = "Your verified R42 membership is preserved. Choose your preferred language."
+            else:
+                notice = "Welcome to the international Cookie community. Choose your preferred language."
+            await interaction.followup.send(await localized_member_notice(member, notice), view=LanguageView(), ephemeral=True)
+        except (discord.HTTPException, RuntimeError):
+            log.exception("Region onboarding failed")
+            await interaction.followup.send(await localized_member_notice(member, "Unable to complete membership selection. Please contact an administrator."), ephemeral=True)
+
+    @discord.ui.button(label="Yes, R42", emoji="🍪", style=discord.ButtonStyle.success, custom_id="chip_region_yes_v1")
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, True)
+
+    @discord.ui.button(label="No, other region", emoji="🌐", style=discord.ButtonStyle.secondary, custom_id="chip_region_no_v1")
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, False)
+
+
+@bot.command(name="onboardingpanel")
+@commands.has_permissions(administrator=True)
+async def onboarding_panel(ctx: commands.Context):
+    if not membership_guild(ctx.guild):
+        return
+    await ctx.send(
+        "🍪 **Welcome to Region 42's community!**\n"
+        "After accepting the Terms and Privacy Agreement, select your region membership below. "
+        "R42-exclusive access requires leadership verification. Then choose your preferred language and cookie flavor.",
+        view=RegionMembershipView(),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
 @bot.command(name="languagepanel")
 @commands.has_permissions(administrator=True)
 async def language_panel(ctx: commands.Context):
         message = (
             "🌍 **Choose Your Language**\n\n"
-            "Welcome to CMON! Choose one or more languages below.\n"
-            "You can select multiple languages and change them at any time.\n\n"
+            "Welcome to CMON! Choose your preferred language below.\n"
+            "Select one preferred language. CHiP automatically updates your authorized private language access.\n\n"
             "🇺🇸 English\n"
             "🇪🇸 Español\n"
             "🇵🇹 Português\n"
@@ -4640,7 +4892,11 @@ async def on_message(message: discord.Message):
     is_chat_channel = bool(
         chat_channel_id and message.channel.id == chat_channel_id
     )
-    if is_direct_mention or is_chat_channel:
+    # Existing AI conversation history is shared by guild/user, not access
+    # network. Do not feed new confidential groups into that shared history.
+    private_group = translation_group_for_channel(message.channel.id)
+    restricted_chat = private_group is not None and private_group[0] in ("r42_general", "legion")
+    if (is_direct_mention or is_chat_channel) and not restricted_chat:
         prompt = strip_chip_mention(message.content, bot_user_id)
         if maintenance_active:
             await send_chip_message_reply(
@@ -4754,7 +5010,10 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if link is None:
         return
 
-    link_group, _, _, _ = link
+    link_group, source_channel_id, _, _ = link
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id:
+        return
     emoji_key = emoji_database_key(payload.emoji)
     await add_reaction_source(
         link_group,
@@ -4764,6 +5023,8 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     )
 
     for message_id, channel_id, _, _ in await get_linked_messages(link_group):
+        if not safe_linked_channel(guild, source_channel_id, channel_id):
+            continue
         if message_id == payload.message_id:
             continue
         linked_message = await fetch_linked_message(channel_id, message_id)
@@ -4788,7 +5049,10 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     if link is None:
         return
 
-    link_group, _, _, _ = link
+    link_group, source_channel_id, _, _ = link
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id:
+        return
     emoji_key = emoji_database_key(payload.emoji)
     remaining = await remove_reaction_source(
         link_group,
@@ -4803,6 +5067,8 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         return
 
     for message_id, channel_id, _, _ in await get_linked_messages(link_group):
+        if not safe_linked_channel(guild, source_channel_id, channel_id):
+            continue
         linked_message = await fetch_linked_message(channel_id, message_id)
         if linked_message is None:
             continue
@@ -4839,6 +5105,9 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
     link_group, source_channel_id, source_language, is_original = link
     if not is_original:
         return
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id or not safe_linked_channel(guild, source_channel_id, source_channel_id):
+        return
 
     source_message = await fetch_linked_message(source_channel_id, payload.message_id)
     if source_message is None or source_message.author.bot or source_message.webhook_id is not None:
@@ -4849,7 +5118,13 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
     if not original_text and not media.has_media:
         return
 
-    linked_messages = await get_linked_messages(link_group)
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id:
+        return
+    linked_messages = [
+        item for item in await get_linked_messages(link_group)
+        if safe_linked_channel(guild, source_channel_id, item[1])
+    ]
     target_languages = [
         language
         for _, _, language, target_is_original in linked_messages
@@ -4861,13 +5136,15 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
             source_language,
             target_languages,
             source_message.id,
-            "edit",
+            "private_edit" if translation_group_for_channel(source_channel_id)[0] in ("r42_general", "legion") else "edit",
         )
-        if original_text
+        if original_text and target_languages
         else {}
     )
 
     for message_id, channel_id, target_language, target_is_original in linked_messages:
+        if not safe_linked_channel(guild, source_channel_id, channel_id):
+            continue
         if target_is_original:
             continue
 
@@ -4900,7 +5177,10 @@ async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
     if link is None:
         return
 
-    link_group, _, _, is_original = link
+    link_group, source_channel_id, _, is_original = link
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id:
+        return
     if not is_original:
         return
 
@@ -4910,6 +5190,8 @@ async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
     await delete_link_group(link_group)
 
     for message_id, channel_id, _, target_is_original in linked_messages:
+        if not safe_linked_channel(guild, source_channel_id, channel_id):
+            continue
         if target_is_original:
             continue
 
