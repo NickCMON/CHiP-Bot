@@ -839,49 +839,75 @@ def member_language(member: discord.Member) -> str:
     return "en"
 
 
+PRIVATE_LANGUAGE_ROLE_IDS = set(R42_LANGUAGE_ROLES.values()) | set(LEGION_LANGUAGE_ROLES.values())
+ROLE_SYNC_LOCKS = {}
+ROLE_SYNC_GUILD_ID = env_int("CHIP_MEMBERSHIP_GUILD_ID")
+
+
+def membership_guild(guild):
+    return guild is not None and (
+        guild.id == ROLE_SYNC_GUILD_ID if ROLE_SYNC_GUILD_ID
+        else guild.get_role(R42_MEMBERSHIP_ROLE_ID) is not None
+        and guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID) is not None
+    )
+
+
+def desired_private_roles(role_ids):
+    language = next((code for rid, code in LANGUAGE_ROLE_TO_CODE.items()
+                     if rid in role_ids), None)
+    desired = set()
+    if language and R42_MEMBERSHIP_ROLE_ID in role_ids:
+        desired.add(R42_LANGUAGE_ROLES[language])
+        if LEGION_MEMBERSHIP_ROLE_ID in role_ids:
+            desired.add(LEGION_LANGUAGE_ROLES.get(language, LEGION_LANGUAGE_ROLES["en"]))
+    return desired
+
+
+async def apply_managed_roles(member, managed, desired):
+    current = {role.id for role in member.roles}
+    remove = [role for role in member.roles if role.id in managed - desired]
+    add = [member.guild.get_role(rid) for rid in desired - current]
+    if remove:
+        await member.remove_roles(*remove, reason="CHiP access synchronization")
+    if any(role is None for role in add):
+        raise RuntimeError("Configured access role missing")
+    if add:
+        await member.add_roles(*add, reason="CHiP access synchronization")
+
+
+async def synchronize_member_roles(member, selected_language=None, clear=False):
+    if member.bot or not membership_guild(member.guild):
+        return
+    lock = ROLE_SYNC_LOCKS.setdefault((member.guild.id, member.id), asyncio.Lock())
+    async with lock:
+        member = await member.guild.fetch_member(member.id)
+        ids = {role.id for role in member.roles}
+        if clear or selected_language is not None:
+            desired_public = set() if clear else {selected_language}
+            # Revoke old private access before changing language.
+            await apply_managed_roles(member, PRIVATE_LANGUAGE_ROLE_IDS, set())
+            member = await member.guild.fetch_member(member.id)
+            await apply_managed_roles(member, LANGUAGE_ROLE_IDS, desired_public)
+            member = await member.guild.fetch_member(member.id)
+            ids = {role.id for role in member.roles}
+        desired = set() if member.pending else desired_private_roles(ids)
+        await apply_managed_roles(member, PRIVATE_LANGUAGE_ROLE_IDS, desired)
+
+
 async def set_language_role(interaction: discord.Interaction, role_id: int, language_name: str):
-    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
-        await interaction.response.send_message(
-            "This button can only be used inside the CMON server.",
-            ephemeral=True,
-        )
+    if not isinstance(interaction.user, discord.Member) or not membership_guild(interaction.guild):
+        await interaction.response.send_message("This panel is only available in CMON.", ephemeral=True)
         return
-
-    selected_role = interaction.guild.get_role(role_id)
-    if selected_role is None:
-        await interaction.response.send_message(
-            "I could not find that language role. Please tell an administrator.",
-            ephemeral=True,
-        )
+    if interaction.user.pending:
+        await interaction.response.send_message("Please accept the community rules first.", ephemeral=True)
         return
-
-    roles_to_remove = [
-        role for role in interaction.user.roles
-        if role.id in LANGUAGE_ROLE_IDS and role.id != role_id
-    ]
-
+    await interaction.response.defer(ephemeral=True)
     try:
-        if roles_to_remove:
-            await interaction.user.remove_roles(
-                *roles_to_remove,
-                reason="Member changed language selection",
-            )
-
-        if selected_role not in interaction.user.roles:
-            await interaction.user.add_roles(
-                selected_role,
-                reason=f"Member selected {language_name}",
-            )
-
-        await interaction.response.send_message(
-            f"Your language has been set to **{language_name}**.",
-            ephemeral=True,
-        )
-    except discord.Forbidden:
-        await interaction.response.send_message(
-            "I cannot assign that role. Make sure the Cookie Translator role is above the language roles and has Manage Roles enabled.",
-            ephemeral=True,
-        )
+        await synchronize_member_roles(interaction.user, selected_language=role_id)
+        await interaction.followup.send(f"Your language has been set to **{language_name}**.", ephemeral=True)
+    except (discord.HTTPException, RuntimeError):
+        log.exception("Language role synchronization failed")
+        await interaction.followup.send("Unable to synchronize your language roles. Please contact an administrator.", ephemeral=True)
 
 
 class LanguageView(discord.ui.View):
@@ -971,37 +997,16 @@ class LanguageView(discord.ui.View):
         custom_id="cmon_language_clear",
    )
     async def clear_languages_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        member = interaction.user
-
-        roles_to_remove = [
-            ENGLISH_ROLE_ID,
-            SPANISH_ROLE_ID,
-            PORTUGUESE_ROLE_ID,
-            FRENCH_ROLE_ID,
-            GERMAN_ROLE_ID,
-            TURKISH_ROLE_ID,
-            ARABIC_ROLE_ID,
-            CHINESE_ROLE_ID,
-        ]
-
-        removed = []
-
-        for role_id in roles_to_remove:
-            role = interaction.guild.get_role(role_id)
-            if role and role in member.roles:
-                await member.remove_roles(role)
-                removed.append(role.name)
-
-        if removed:
-            await interaction.response.send_message(
-                "🗑️ All language roles have been removed.",
-                ephemeral=True,
-            )
-        else:
-            await interaction.response.send_message(
-                "You don't currently have any language roles.",
-                 ephemeral=True,
-            )
+        if not isinstance(interaction.user, discord.Member) or not membership_guild(interaction.guild):
+            await interaction.response.send_message("This panel is only available in CMON.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await synchronize_member_roles(interaction.user, clear=True)
+            await interaction.followup.send("All language roles have been removed.", ephemeral=True)
+        except (discord.HTTPException, RuntimeError):
+            log.exception("Language role clearing failed")
+            await interaction.followup.send("Unable to clear language roles. Please contact an administrator.", ephemeral=True)
 
 
 # Cosmetic cookie color roles. These roles should have no permissions enabled.
@@ -4471,8 +4476,42 @@ async def sync_application_commands() -> None:
 
 
 @bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if after.bot or not membership_guild(after.guild):
+        return
+    relevant = LANGUAGE_ROLE_IDS | PRIVATE_LANGUAGE_ROLE_IDS | {R42_MEMBERSHIP_ROLE_ID, LEGION_MEMBERSHIP_ROLE_ID}
+    if ({r.id for r in before.roles} ^ {r.id for r in after.roles}) & relevant or before.pending != after.pending:
+        try:
+            await synchronize_member_roles(after)
+        except (discord.HTTPException, RuntimeError):
+            log.exception("Access synchronization failed for member %s", after.id)
+
+
+@tasks.loop(minutes=15)
+async def reconcile_private_access():
+    for guild in bot.guilds:
+        if not membership_guild(guild):
+            continue
+        try:
+            async for member in guild.fetch_members(limit=None):
+                if member.bot:
+                    continue
+                ids = {r.id for r in member.roles}
+                desired = set() if member.pending else desired_private_roles(ids)
+                if ids & PRIVATE_LANGUAGE_ROLE_IDS != desired:
+                    try:
+                        await synchronize_member_roles(member)
+                    except (discord.HTTPException, RuntimeError):
+                        log.exception("Access reconciliation failed for member %s", member.id)
+        except discord.HTTPException:
+            log.exception("Could not enumerate members for access reconciliation")
+
+
+@bot.event
 async def on_ready():
     await initialize_database()
+    if not reconcile_private_access.is_running():
+        reconcile_private_access.start()
 
     if not getattr(bot, "language_view_added", False):
         bot.add_view(LanguageView())
@@ -4527,7 +4566,7 @@ async def language_panel(ctx: commands.Context):
         message = (
             "🌍 **Choose Your Language**\n\n"
             "Welcome to CMON! Choose one or more languages below.\n"
-            "You can select multiple languages and change them at any time.\n\n"
+            "Select one preferred language. CHiP automatically updates your authorized private language access.\n\n"
             "🇺🇸 English\n"
             "🇪🇸 Español\n"
             "🇵🇹 Português\n"
