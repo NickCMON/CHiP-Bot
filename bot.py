@@ -890,12 +890,20 @@ async def synchronize_member_roles(member, selected_language=None, clear=False):
             await apply_managed_roles(member, LANGUAGE_ROLE_IDS, desired_public)
             member = await member.guild.fetch_member(member.id)
             ids = {role.id for role in member.roles}
+        # Revoke stale private access before any optional membership cleanup.
+        desired = set() if member.pending else desired_private_roles(ids)
+        await apply_managed_roles(member, PRIVATE_LANGUAGE_ROLE_IDS, desired)
+        if member.pending:
+            return
         if R42_MEMBERSHIP_ROLE_ID in ids and COOKIE_MEMBERSHIP_ROLE_ID in ids:
             visitor = member.guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID)
             if visitor is not None:
                 await member.remove_roles(visitor, reason="Verified R42 membership supersedes visitor membership")
-        desired = set() if member.pending else desired_private_roles(ids)
-        await apply_managed_roles(member, PRIVATE_LANGUAGE_ROLE_IDS, desired)
+        elif R42_MEMBERSHIP_ROLE_ID not in ids and COOKIE_MEMBERSHIP_ROLE_ID not in ids and ids & LANGUAGE_ROLE_IDS:
+            visitor = member.guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID)
+            if visitor is None:
+                raise RuntimeError("Cookie membership role missing")
+            await member.add_roles(visitor, reason="CHiP public community membership")
 
 
 async def set_language_role(interaction: discord.Interaction, role_id: int, language_name: str):
@@ -1779,6 +1787,7 @@ async def relay_text_across_translation_group(
         language
         for channel_id, language in group_channels.items()
         if channel_id != source_channel_id
+        and private_route_channel_safe(guild.get_channel(channel_id), group_name, language)
     ]
     translations = (
         await translate_for_targets(
@@ -1788,7 +1797,7 @@ async def relay_text_across_translation_group(
             source_message_id,
             request_kind,
         )
-        if original_text
+        if original_text and target_languages
         else {}
     )
     link_group = uuid.uuid4().hex
@@ -1808,8 +1817,11 @@ async def relay_text_across_translation_group(
             continue
 
         target_channel = guild.get_channel(target_channel_id)
-        if not private_route_channel_safe(target_channel, group_name, target_language):
+        if (not private_route_channel_safe(target_channel, group_name, target_language)
+                or not private_route_channel_safe(guild.get_channel(source_channel_id), group_name, source_language)):
             log.warning("Blocked relay to unsafe private channel %s", target_channel_id)
+            continue
+        if original_text and target_channel_id != source_channel_id and target_language not in translations:
             continue
         if not isinstance(target_channel, discord.TextChannel):
             log.error("Cannot find target text channel ID %s", target_channel_id)
@@ -4551,7 +4563,10 @@ async def reconcile_private_access():
                     continue
                 ids = {r.id for r in member.roles}
                 desired = set() if member.pending else desired_private_roles(ids)
-                if ids & PRIVATE_LANGUAGE_ROLE_IDS != desired or {R42_MEMBERSHIP_ROLE_ID, COOKIE_MEMBERSHIP_ROLE_ID} <= ids:
+                if (ids & PRIVATE_LANGUAGE_ROLE_IDS != desired
+                    or {R42_MEMBERSHIP_ROLE_ID, COOKIE_MEMBERSHIP_ROLE_ID} <= ids
+                    or (not member.pending and ids & LANGUAGE_ROLE_IDS
+                        and not ids & {R42_MEMBERSHIP_ROLE_ID, COOKIE_MEMBERSHIP_ROLE_ID})):
                     try:
                         await synchronize_member_roles(member)
                     except (discord.HTTPException, RuntimeError):
@@ -4679,7 +4694,7 @@ async def onboarding_panel(ctx: commands.Context):
 async def language_panel(ctx: commands.Context):
         message = (
             "🌍 **Choose Your Language**\n\n"
-            "Welcome to CMON! Choose one or more languages below.\n"
+            "Welcome to CMON! Choose your preferred language below.\n"
             "Select one preferred language. CHiP automatically updates your authorized private language access.\n\n"
             "🇺🇸 English\n"
             "🇪🇸 Español\n"
