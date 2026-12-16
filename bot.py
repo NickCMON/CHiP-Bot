@@ -4125,6 +4125,14 @@ async def chip_chat_command(
         )
         return
 
+    group = translation_group_for_channel(interaction.channel_id)
+    if group is not None and group[0] in ("r42_general", "legion"):
+        await interaction.response.send_message(
+            "Conversational AI is disabled in confidential channels. Automatic translation remains available.",
+            ephemeral=True,
+        )
+        return
+
     clean_message = message.strip()
     if not clean_message:
         await interaction.response.send_message(
