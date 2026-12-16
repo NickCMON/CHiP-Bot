@@ -157,11 +157,62 @@ SVS_CHANNELS = {
 }
 
 # Each message is translated only to channels inside its own group.
+R42_GENERAL_CHANNELS: Dict[int, str] = {
+    1580479749149556838: "en",
+    1581751607719239861: "es",
+    1581751649117011978: "pt",
+    1581751681300041891: "fr",
+    1581751710169309334: "de",
+    1581751743803293756: "tr",
+    1581751777240293436: "ar",
+    1581751808399769843: "zh-CN",
+}
+
+LEGION_CHANNELS: Dict[int, str] = {
+    1580478995856629810: "en",
+    1581757363944292612: "es",
+    1581757509037989939: "pt",
+}
+
 TRANSLATION_GROUPS = {
     "general": GENERAL_CHANNELS,
     "r4_officers": R4_CHANNELS,
     "svs": SVS_CHANNELS,
+    "r42_general": R42_GENERAL_CHANNELS,
+    "legion": LEGION_CHANNELS,
 }
+
+COOKIE_MEMBERSHIP_ROLE_ID = 1529545121001902262
+R42_MEMBERSHIP_ROLE_ID = 1571331776566001664
+LEGION_MEMBERSHIP_ROLE_ID = 1580380853740118148
+
+R42_LANGUAGE_ROLES = {
+    "en": 1580461746882351164,
+    "es": 1580461965195616276,
+    "pt": 1580462137153683547,
+    "fr": 1580462223984435260,
+    "de": 1580462282092060713,
+    "tr": 1580462289881010307,
+    "ar": 1580462291202211912,
+    "zh-CN": 1580462388048826408,
+}
+
+LEGION_LANGUAGE_ROLES = {
+    "en": 1580729057312772116,
+    "es": 1580729234350014618,
+    "pt": 1580729269460668507,
+}
+
+# Reject ambiguous routing rather than forwarding private messages into
+# a group selected by dictionary order.
+_configured_channel_ids = [
+    channel_id
+    for channels in TRANSLATION_GROUPS.values()
+    for channel_id in channels
+]
+if len(_configured_channel_ids) != len(set(_configured_channel_ids)):
+    raise RuntimeError("Duplicate translation channel IDs across groups")
+
 
 LANGUAGE_NAMES = {
     "en": "English",
