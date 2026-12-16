@@ -1711,6 +1711,39 @@ def translation_group_for_channel(
     return None
 
 
+def private_route_channel_safe(channel, group_name, language):
+    """Fail closed on unexpected visibility grants in new private networks."""
+    if group_name not in ("r42_general", "legion"):
+        return True
+    if not isinstance(channel, discord.TextChannel) or not membership_guild(channel.guild):
+        return False
+    if channel.overwrites_for(channel.guild.default_role).view_channel is not False:
+        return False
+    expected = (R42_LANGUAGE_ROLES if group_name == "r42_general" else LEGION_LANGUAGE_ROLES)[language]
+    role = channel.guild.get_role(expected)
+    if role is None or channel.overwrites_for(role).view_channel is not True:
+        return False
+    for target, overwrite in channel.overwrites.items():
+        if overwrite.view_channel is not True or target.id == expected:
+            continue
+        if isinstance(target, discord.Role):
+            if target.permissions.administrator or (target.managed and target.is_bot_managed()):
+                continue
+        elif isinstance(target, discord.Member):
+            if target.bot or target.id == channel.guild.owner_id or target.guild_permissions.administrator:
+                continue
+        return False
+    return True
+
+
+def safe_linked_channel(guild, source_channel_id, target_channel_id):
+    source = translation_group_for_channel(source_channel_id)
+    target = translation_group_for_channel(target_channel_id)
+    if source is None or target is None or source[0] != target[0]:
+        return False
+    return private_route_channel_safe(guild.get_channel(source_channel_id), source[0], source[1][source_channel_id]) and private_route_channel_safe(guild.get_channel(target_channel_id), target[0], target[1][target_channel_id])
+
+
 async def relay_text_across_translation_group(
     *,
     guild: discord.Guild,
@@ -1729,6 +1762,9 @@ async def relay_text_across_translation_group(
     """Mirror one human or CHiP message to every other language channel."""
 
     source_language = group_channels[source_channel_id]
+    if not private_route_channel_safe(guild.get_channel(source_channel_id), group_name, source_language):
+        log.warning("Blocked relay from unsafe private channel %s", source_channel_id)
+        return
     target_languages = [
         language
         for channel_id, language in group_channels.items()
@@ -1762,6 +1798,9 @@ async def relay_text_across_translation_group(
             continue
 
         target_channel = guild.get_channel(target_channel_id)
+        if not private_route_channel_safe(target_channel, group_name, target_language):
+            log.warning("Blocked relay to unsafe private channel %s", target_channel_id)
+            continue
         if not isinstance(target_channel, discord.TextChannel):
             log.error("Cannot find target text channel ID %s", target_channel_id)
             continue
@@ -4795,7 +4834,11 @@ async def on_message(message: discord.Message):
     is_chat_channel = bool(
         chat_channel_id and message.channel.id == chat_channel_id
     )
-    if is_direct_mention or is_chat_channel:
+    # Existing AI conversation history is shared by guild/user, not access
+    # network. Do not feed new confidential groups into that shared history.
+    private_group = translation_group_for_channel(message.channel.id)
+    restricted_chat = private_group is not None and private_group[0] in ("r42_general", "legion")
+    if (is_direct_mention or is_chat_channel) and not restricted_chat:
         prompt = strip_chip_mention(message.content, bot_user_id)
         if maintenance_active:
             await send_chip_message_reply(
@@ -4909,7 +4952,10 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if link is None:
         return
 
-    link_group, _, _, _ = link
+    link_group, source_channel_id, _, _ = link
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id:
+        return
     emoji_key = emoji_database_key(payload.emoji)
     await add_reaction_source(
         link_group,
@@ -4919,6 +4965,8 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     )
 
     for message_id, channel_id, _, _ in await get_linked_messages(link_group):
+        if not safe_linked_channel(guild, source_channel_id, channel_id):
+            continue
         if message_id == payload.message_id:
             continue
         linked_message = await fetch_linked_message(channel_id, message_id)
@@ -4943,7 +4991,10 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     if link is None:
         return
 
-    link_group, _, _, _ = link
+    link_group, source_channel_id, _, _ = link
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id:
+        return
     emoji_key = emoji_database_key(payload.emoji)
     remaining = await remove_reaction_source(
         link_group,
@@ -4958,6 +5009,8 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         return
 
     for message_id, channel_id, _, _ in await get_linked_messages(link_group):
+        if not safe_linked_channel(guild, source_channel_id, channel_id):
+            continue
         linked_message = await fetch_linked_message(channel_id, message_id)
         if linked_message is None:
             continue
@@ -5004,7 +5057,13 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
     if not original_text and not media.has_media:
         return
 
-    linked_messages = await get_linked_messages(link_group)
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id:
+        return
+    linked_messages = [
+        item for item in await get_linked_messages(link_group)
+        if safe_linked_channel(guild, source_channel_id, item[1])
+    ]
     target_languages = [
         language
         for _, _, language, target_is_original in linked_messages
@@ -5055,7 +5114,10 @@ async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
     if link is None:
         return
 
-    link_group, _, _, is_original = link
+    link_group, source_channel_id, _, is_original = link
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None or source_channel_id != payload.channel_id:
+        return
     if not is_original:
         return
 
@@ -5065,6 +5127,8 @@ async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
     await delete_link_group(link_group)
 
     for message_id, channel_id, _, target_is_original in linked_messages:
+        if not safe_linked_channel(guild, source_channel_id, channel_id):
+            continue
         if target_is_original:
             continue
 
