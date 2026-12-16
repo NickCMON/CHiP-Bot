@@ -890,6 +890,10 @@ async def synchronize_member_roles(member, selected_language=None, clear=False):
             await apply_managed_roles(member, LANGUAGE_ROLE_IDS, desired_public)
             member = await member.guild.fetch_member(member.id)
             ids = {role.id for role in member.roles}
+        if R42_MEMBERSHIP_ROLE_ID in ids and COOKIE_MEMBERSHIP_ROLE_ID in ids:
+            visitor = member.guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID)
+            if visitor is not None:
+                await member.remove_roles(visitor, reason="Verified R42 membership supersedes visitor membership")
         desired = set() if member.pending else desired_private_roles(ids)
         await apply_managed_roles(member, PRIVATE_LANGUAGE_ROLE_IDS, desired)
 
@@ -904,7 +908,7 @@ async def set_language_role(interaction: discord.Interaction, role_id: int, lang
     await interaction.response.defer(ephemeral=True)
     try:
         await synchronize_member_roles(interaction.user, selected_language=role_id)
-        await interaction.followup.send(f"Your language has been set to **{language_name}**.", ephemeral=True)
+        await interaction.followup.send(f"Your language has been set to **{language_name}**. Choose your cookie flavor below (optional).", view=CookieColorView(), ephemeral=True)
     except (discord.HTTPException, RuntimeError):
         log.exception("Language role synchronization failed")
         await interaction.followup.send("Unable to synchronize your language roles. Please contact an administrator.", ephemeral=True)
@@ -4498,7 +4502,7 @@ async def reconcile_private_access():
                     continue
                 ids = {r.id for r in member.roles}
                 desired = set() if member.pending else desired_private_roles(ids)
-                if ids & PRIVATE_LANGUAGE_ROLE_IDS != desired:
+                if ids & PRIVATE_LANGUAGE_ROLE_IDS != desired or {R42_MEMBERSHIP_ROLE_ID, COOKIE_MEMBERSHIP_ROLE_ID} <= ids:
                     try:
                         await synchronize_member_roles(member)
                     except (discord.HTTPException, RuntimeError):
@@ -4512,6 +4516,10 @@ async def on_ready():
     await initialize_database()
     if not reconcile_private_access.is_running():
         reconcile_private_access.start()
+
+    if not getattr(bot, "region_view_added", False):
+        bot.add_view(RegionMembershipView())
+        bot.region_view_added = True
 
     if not getattr(bot, "language_view_added", False):
         bot.add_view(LanguageView())
@@ -4558,6 +4566,63 @@ async def on_ready():
     print("\nCOOKIE TRANSLATOR IS ONLINE")
     print(f"Logged in as: {bot.user}")
     print("CHiP is ready.\n")
+
+
+class RegionMembershipView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def choose(self, interaction, requested_r42):
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not membership_guild(interaction.guild):
+            await interaction.response.send_message("This panel is only available in CMON.", ephemeral=True)
+            return
+        if member.pending:
+            await interaction.response.send_message("Please accept the community agreements first.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            member = await interaction.guild.fetch_member(member.id)
+            ids = {role.id for role in member.roles}
+            # Self-declaration cannot grant or revoke verified regional membership.
+            verified = R42_MEMBERSHIP_ROLE_ID in ids
+            if not verified and COOKIE_MEMBERSHIP_ROLE_ID not in ids:
+                role = interaction.guild.get_role(COOKIE_MEMBERSHIP_ROLE_ID)
+                if role is None:
+                    raise RuntimeError("Cookie membership role missing")
+                await member.add_roles(role, reason="CHiP community onboarding")
+            if requested_r42 and not verified:
+                notice = "R42 access requires leadership verification. Contact a moderator privately to verify your membership. You can select your language now."
+            elif verified:
+                notice = "Your verified R42 membership is preserved. Choose your preferred language."
+            else:
+                notice = "Welcome to the international Cookie community. Choose your preferred language."
+            await interaction.followup.send(notice, view=LanguageView(), ephemeral=True)
+        except (discord.HTTPException, RuntimeError):
+            log.exception("Region onboarding failed")
+            await interaction.followup.send("Unable to complete membership selection. Please contact an administrator.", ephemeral=True)
+
+    @discord.ui.button(label="Yes, R42", emoji="🍪", style=discord.ButtonStyle.success, custom_id="chip_region_yes_v1")
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, True)
+
+    @discord.ui.button(label="No, other region", emoji="🌐", style=discord.ButtonStyle.secondary, custom_id="chip_region_no_v1")
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, False)
+
+
+@bot.command(name="onboardingpanel")
+@commands.has_permissions(administrator=True)
+async def onboarding_panel(ctx: commands.Context):
+    if not membership_guild(ctx.guild):
+        return
+    await ctx.send(
+        "🍪 **Welcome to Region 42's community!**\n"
+        "After accepting the Terms and Privacy Agreement, select your region membership below. "
+        "R42-exclusive access requires leadership verification. Then choose your preferred language and cookie flavor.",
+        view=RegionMembershipView(),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 @bot.command(name="languagepanel")
